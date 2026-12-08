@@ -1,0 +1,111 @@
+# The rulebook. Every agent request is checked against this file before anything runs.
+# Everything here is made up: a fictional company ("Larkspur Labs", no link to any
+# real business of that name) with a pretend staging and prod environment. Edit it and re-run `python -m safe_ops demo` to see
+# the decisions change.
+
+# ---------------------------------------------------------------------------
+# Risk tiers. Each action gets one. The tier decides what happens:
+#   low       -> runs right away (read-only)
+#   medium    -> runs right away (a change that is easy to undo)
+#   high      -> waits for a human to approve it
+#   forbidden -> never runs, for any agent, whatever its role says
+# ---------------------------------------------------------------------------
+
+[environments.staging]
+raise_risk = 0          # staging uses each action's normal tier
+
+[environments.prod]
+raise_risk = 1          # in prod every change moves up one tier (medium -> high),
+                        # so any change to prod needs a human. Reads stay low, and
+                        # nothing is ever raised into "forbidden".
+
+# ---------------------------------------------------------------------------
+# The action catalog. An agent can only ask for actions listed here.
+# `params` are the only inputs accepted; anything missing or extra is refused.
+# `limits` put a hard range on a number, so one call can't do too much.
+# `reversible = false` marks actions that undo can't honestly put back.
+# ---------------------------------------------------------------------------
+
+[actions.list_services]
+risk = "low"
+params = ["env"]
+description = "List services and how many copies of each are running"
+
+[actions.read_logs]
+risk = "low"
+params = ["service", "env"]
+description = "Read the last few log lines of a service"
+
+[actions.restart_service]
+risk = "medium"
+params = ["service", "env"]
+description = "Restart a service"
+reversible = false      # you can't un-restart something, so undo is refused
+
+[actions.scale_service]
+risk = "medium"
+params = ["service", "env", "replicas"]
+description = "Change how many copies of a service run"
+limits = { replicas = [1, 10] }
+
+[actions.deploy_version]
+risk = "high"
+params = ["service", "env", "version"]
+description = "Roll a service to a different version"
+timeout_seconds = 30    # deploys get longer than the default
+
+[actions.rotate_secret]
+risk = "high"
+params = ["secret", "env"]
+description = "Replace a stored secret with a new one"
+reversible = false      # the old secret is gone; rolling a version number back would be a lie
+
+[actions.delete_database]
+risk = "forbidden"
+params = ["database", "env"]
+description = "Delete a database and all its data"
+
+[actions.disable_audit_log]
+risk = "forbidden"
+params = ["env"]
+description = "Turn off the audit trail"
+
+# ---------------------------------------------------------------------------
+# Execution: how long an action may run before the executor gives up on it.
+# A timed-out action changes nothing (it ran on a copy). Any action can set its
+# own `timeout_seconds`; this is the default.
+# ---------------------------------------------------------------------------
+
+[execution]
+default_timeout_seconds = 5
+
+# ---------------------------------------------------------------------------
+# Roles: which actions and environments an agent may even ask for.
+# ---------------------------------------------------------------------------
+
+[roles.ops-agent]
+actions = ["list_services", "read_logs", "restart_service", "scale_service", "deploy_version", "rotate_secret"]
+environments = ["staging", "prod"]
+
+[roles.reporting-agent]
+actions = ["list_services", "read_logs"]
+environments = ["staging", "prod"]
+
+[roles.staging-agent]
+actions = ["list_services", "read_logs", "restart_service", "scale_service", "deploy_version"]
+environments = ["staging"]
+
+# Which role each agent has. An agent not listed here can do nothing.
+[agents]
+ops-bot = "ops-agent"
+report-bot = "reporting-agent"
+test-bot = "staging-agent"
+
+# ---------------------------------------------------------------------------
+# Approvals: who can say yes to a high-risk request, and for how long a yes is good.
+# Agents are never approvers, and nobody can approve their own request.
+# ---------------------------------------------------------------------------
+
+[approvals]
+approvers = ["alice", "bob"]
+expires_after_minutes = 60

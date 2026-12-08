@@ -1,0 +1,20 @@
+[project]
+name = "safe-agent-ops"
+version = "0.1.0"
+description = "A policy gateway that limits an AI agent to approved actions, with risk tiers, human approval and a tamper-evident audit trail."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# One-line `a = x; b = y` setup in tests reads fine and keeps each case short.
+per-file-ignores = { "tests/*" = ["E702"] }

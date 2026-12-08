@@ -1,0 +1,198 @@
+"""Stale approvals, hostile inputs, policy typos, a broken audit trail and parallel approves."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+from safe_ops.gateway import BLOCKED, EXECUTED_STATUS, FAILED_STATUS, REFUSED, WAITING, Gateway
+from safe_ops.policy import DEFAULT_POLICY, Policy, PolicyError
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def raw_policy():
+    with open(DEFAULT_POLICY, "rb") as fh:
+        return tomllib.load(fh)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.home = Path(self.dir.name)
+        self.gw = Gateway(Policy.load(), self.home)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def replicas(self):
+        return self.gw.env.state()["envs"]["prod"]["services"]["checkout"]["replicas"]
+
+    def scale(self, n):
+        r = self.gw.submit("ops-bot", "scale_service", {"service": "checkout", "env": "prod", "replicas": n})
+        self.assertEqual(r.status, WAITING)
+        return r.request_id
+
+
+class StaleApprovalTests(Base):
+    def test_approval_refused_when_state_changed_since_the_preview(self):
+        first = self.scale(4)    # previewed as 3 -> 4
+        second = self.scale(10)  # previewed as 3 -> 10
+        self.assertEqual(self.gw.approve(second, "alice").status, EXECUTED_STATUS)
+        r = self.gw.approve(first, "alice")
+        self.assertEqual(r.status, REFUSED)
+        self.assertIn("changed since", r.message)
+        self.assertEqual(self.replicas(), 10)
+        self.assertEqual(r.changes, {"envs.prod.services.checkout.replicas": [10, 4]})
+        req = self.gw.approvals.get(first)
+        self.assertEqual(req.status, "failed")
+        # What the queue shows is never rewritten after it was queued.
+        self.assertEqual(req.preview, {"envs.prod.services.checkout.replicas": [3, 4]})
+        self.assertIn("approval_refused", [e["event"] for e in self.gw.audit.entries()])
+
+    def test_one_approvers_refusal_cannot_rebind_another_approvers_yes(self):
+        # Alice reads the queue and sees 3 -> 4. Meanwhile the state moves to 10, and
+        # bob's approve is refused. Alice's later yes must not run 10 -> 4, which
+        # nobody showed her.
+        first = self.scale(4)
+        alice_saw = self.gw.approvals.get(first).preview
+        self.assertEqual(self.gw.approve(self.scale(10), "bob").status, EXECUTED_STATUS)
+        self.assertEqual(self.gw.approve(first, "bob").status, REFUSED)
+        r = self.gw.approve(first, "alice")
+        self.assertEqual(r.status, REFUSED, f"ran {r.changes}, but alice saw {alice_saw}")
+        self.assertEqual(self.replicas(), 10)
+        # The agent asks again, and the new request shows the real effect.
+        again = self.scale(4)
+        self.assertEqual(self.gw.approvals.get(again).preview, {"envs.prod.services.checkout.replicas": [10, 4]})
+        self.assertEqual(self.gw.approve(again, "alice").status, EXECUTED_STATUS)
+        self.assertEqual(self.replicas(), 4)
+
+
+class HostileInputTests(Base):
+    def assert_blocked(self, agent, action, params):
+        before = self.gw.env.state()
+        r = self.gw.submit(agent, action, params)
+        self.assertEqual(r.status, BLOCKED, r.message)
+        self.assertEqual(self.gw.env.state(), before)
+        self.assertEqual(self.gw.audit.entries()[-1]["event"], "blocked")
+        ok, msg = self.gw.audit.verify()
+        self.assertTrue(ok, msg)
+
+    def test_malformed_requests_are_refused_and_audited_never_a_crash(self):
+        good = {"service": "checkout", "env": "staging"}
+        cases = [
+            ("ops-bot", "scale_service", {**good, "replicas": "9" * 5000}),
+            ("ops-bot", "scale_service", {**good, "replicas": 10 ** 5000}),
+            ("ops-bot", "scale_service", {**good, "replicas": "²"}),
+            (["ops-bot"], "restart_service", good),
+            ("ops-bot", ["restart_service"], good),
+            ("ops-bot", "restart_service", None),
+            ("ops-bot", "restart_service", {**good, 1: "x"}),
+            ("ops-bot", "restart_service", {"service": "x" * 10_000, "env": "staging"}),
+        ]
+        for i, (agent, action, params) in enumerate(cases):
+            with self.subTest(case=i):
+                self.assert_blocked(agent, action, params)
+
+    def test_cli_refuses_odd_digits_with_a_reason(self):
+        from tests.test_cli import run
+        code, out = run("--home", str(self.home), "request", "ops-bot", "scale_service",
+                        "service=checkout", "env=staging", "replicas=²")
+        self.assertEqual(code, 1)
+        self.assertIn("blocked", out)
+
+
+class StrictPolicyTests(unittest.TestCase):
+    def assert_refused(self, raw, text):
+        with self.assertRaises(PolicyError) as ctx:
+            Policy.from_dict(raw)
+        self.assertIn(text, str(ctx.exception))
+
+    def test_unknown_keys_fail_closed(self):
+        raw = raw_policy(); raw["environments"]["prod"] = {"raise_rsk": 1}
+        self.assert_refused(raw, "raise_rsk")
+        raw = raw_policy(); raw["actions"]["scale_service"]["limit"] = raw["actions"]["scale_service"].pop("limits")
+        self.assert_refused(raw, "limit")
+        raw = raw_policy(); raw["actions"]["restart_service"]["reversable"] = False
+        self.assert_refused(raw, "reversable")
+        raw = raw_policy(); raw["approval"] = raw.pop("approvals")
+        self.assert_refused(raw, "approval")
+        raw = raw_policy(); raw["roles"]["ops-agent"]["action"] = ["read_logs"]
+        self.assert_refused(raw, "action")
+
+    def test_raise_risk_is_required(self):
+        raw = raw_policy(); raw["environments"]["prod"] = {}
+        self.assert_refused(raw, "raise_risk")
+
+    def test_wrong_types_are_refused(self):
+        raw = raw_policy(); raw["approvals"]["approvers"] = "alice"
+        self.assert_refused(raw, "approvers")
+        raw = raw_policy(); raw["roles"]["ops-agent"]["actions"] = "read_logs"
+        self.assert_refused(raw, "actions")
+        raw = raw_policy(); raw["actions"]["scale_service"]["params"] = "replicas"
+        self.assert_refused(raw, "params")
+        raw = raw_policy(); raw["actions"]["scale_service"]["limits"] = {"replicas": [10, 1]}
+        self.assert_refused(raw, "limits")
+        raw = raw_policy(); raw["approvals"]["expires_after_minutes"] = 0
+        self.assert_refused(raw, "expires_after_minutes")
+
+    def test_malformed_toml_is_a_policy_error(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as fh:
+            fh.write("[actions\n")
+        try:
+            with self.assertRaises(PolicyError):
+                Policy.load(fh.name)
+        finally:
+            os.unlink(fh.name)
+        with self.assertRaises(PolicyError):
+            Policy.load("/nonexistent/policy.toml")
+
+
+class UndoSentinelTests(Base):
+    def test_a_version_that_looks_like_the_missing_marker_survives_undo(self):
+        args = {"service": "checkout", "env": "staging"}
+        for version in ("<missing>", "2.5.0"):
+            r = self.gw.submit("test-bot", "deploy_version", {**args, "version": version})
+            self.assertEqual(self.gw.approve(r.request_id, "alice").status, EXECUTED_STATUS)
+        self.assertEqual(self.gw.undo("RUN-0002", "bob").status, EXECUTED_STATUS)
+        svc = self.gw.env.state()["envs"]["staging"]["services"]["checkout"]
+        self.assertEqual(svc.get("version"), "<missing>")
+
+
+class AuditFailsClosedTests(Base):
+    def test_nothing_runs_if_the_audit_trail_cannot_be_written(self):
+        with (self.home / "audit.jsonl").open("a") as fh:
+            fh.write('{"seq": 1, "half a line')
+        before = self.gw.env.state()
+        r = self.gw.submit("ops-bot", "restart_service", {"service": "checkout", "env": "staging"})
+        self.assertEqual(r.status, FAILED_STATUS)
+        self.assertIn("audit", r.message)
+        self.assertEqual(self.gw.env.state(), before)
+
+    def test_executing_is_logged_before_the_change(self):
+        self.gw.submit("ops-bot", "restart_service", {"service": "checkout", "env": "staging"})
+        self.assertEqual([e["event"] for e in self.gw.audit.entries()], ["executing", "executed"])
+
+
+class ParallelApproveTests(Base):
+    def test_parallel_approves_run_the_request_once(self):
+        req = self.scale(6)
+        cmd = [sys.executable, "-m", "safe_ops", "--home", str(self.home), "approve", req, "--as", "alice"]
+        procs = [subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for _ in range(6)]
+        results = [p.communicate(timeout=60) for p in procs]
+        for _, err in results:
+            self.assertEqual(err, "")
+        self.assertEqual(sum('"executed"' in out for out, _ in results), 1)
+        events = [e["event"] for e in self.gw.audit.entries()]
+        self.assertEqual(events.count("executed"), 1)
+        ok, msg = self.gw.audit.verify()
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.replicas(), 6)
+
+
+if __name__ == "__main__":
+    unittest.main()
