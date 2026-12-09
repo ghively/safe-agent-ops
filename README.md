@@ -202,6 +202,10 @@ It's a small, readable example of the pattern, not a product. In a real deployme
   fingerprints sit next to the requests they protect, so the same applies: someone
   who can edit `approvals.json` can set a closed request back to pending and
   have it approved a second time.
+  `runs.json` (the record of what ran) and `environment.json` (the mock
+  environment's state) are not tamper-evident at all: they carry no hash chain
+  or fingerprint, so anyone who can write to them can change what the gateway
+  reports or believes without leaving a trace in the audit log.
 - **A real trust boundary for tickets.** The executor refuses anything without a
   ticket signed with its key, which is what stops an agent that only holds the
   gateway from going around it. Here the gateway and executor share one Python
