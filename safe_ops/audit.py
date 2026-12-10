@@ -4,10 +4,14 @@ Each line is one JSON event. Every event stores the hash of the event before it,
 so changing, deleting or reordering any past line breaks the chain from that
 point on, and `verify()` says exactly where.
 
-One gap a chain can't close on its own: cutting lines off the *end* leaves a
-shorter chain that is still valid. `head()` returns the latest sequence number
-and hash; keep that somewhere the agent can't write (a ticket, a chat message,
-a separate store) and pass it back to `verify(expected_head=...)` to catch it.
+One gap a chain can't close on its own: cutting lines off the *end*, or rewriting
+the whole file with fresh hashes, leaves a chain that is still valid. So every
+write also saves the head (latest sequence number and hash) in a small file
+outside the audit folder, and `verify()` compares the log with it by default.
+The head file lives under $SAFE_OPS_HEAD_DIR, or the user's state folder
+($XDG_STATE_HOME/safe-ops/heads, normally ~/.local/state/safe-ops/heads). Point
+it at a place the agent can't write. You can still pass your own copy with
+`verify(expected_head=...)`.
 """
 
 from __future__ import annotations
@@ -33,11 +37,43 @@ def _digest(entry: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def default_head_dir() -> Path:
+    """Where saved heads go when the caller does not choose: never inside the audit folder."""
+    explicit = os.environ.get("SAFE_OPS_HEAD_DIR")
+    if explicit:
+        return Path(explicit)
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(state) / "safe-ops" / "heads"
+
+
 class AuditLog:
-    def __init__(self, path: str | Path, clock: Callable[[], datetime] | None = None):
+    def __init__(self, path: str | Path, clock: Callable[[], datetime] | None = None,
+                 head_path: str | Path | None = None):
         self.path = Path(path)
         self.clock = clock or (lambda: datetime.now(UTC))
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if head_path is None:  # one head file per log, named after the log's full path
+            name = hashlib.sha256(str(self.path.resolve()).encode()).hexdigest()[:32] + ".head"
+            head_path = default_head_dir() / name
+        self.head_path = Path(head_path)
+        if self.head_path.resolve().parent == self.path.resolve().parent:
+            raise AuditError("the saved head must not live in the audit folder")
+
+    def saved_head(self) -> str | None:
+        """The head saved outside the audit folder at the last write, or None if there is none."""
+        try:
+            return self.head_path.read_text().strip() or None
+        except FileNotFoundError:
+            return None
+
+    def _save_head(self, entry: dict[str, Any]) -> None:
+        self.head_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.head_path.with_suffix(".tmp")
+        with tmp.open("w") as fh:
+            fh.write(f"{entry['seq']}:{entry['hash']}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.head_path)
 
     def entries(self) -> list[dict[str, Any]]:
         if not self.path.exists():
@@ -67,6 +103,7 @@ class AuditLog:
             fh.write(line)
             fh.flush()
             os.fsync(fh.fileno())
+        self._save_head(entry)
         return entry
 
     def head(self) -> str:
@@ -75,11 +112,17 @@ class AuditLog:
         return f"{entries[-1]['seq']}:{entries[-1]['hash']}" if entries else f"0:{GENESIS}"
 
     def verify(self, expected_head: str | None = None) -> tuple[bool, str]:
+        """Check the chain, then check it against a head: the one passed in, or the saved one."""
         prev = GENESIS
         try:
             entries = self.entries()
         except json.JSONDecodeError as exc:
             return False, f"a line is not valid JSON ({exc})"
+        if expected_head is None:
+            try:
+                expected_head = self.saved_head()
+            except OSError as exc:
+                return False, f"the saved head cannot be read ({exc})"
         for i, entry in enumerate(entries, start=1):
             if entry.get("seq") != i:
                 return False, (f"line {i}: sequence number is {entry.get('seq')}, expected {i} "

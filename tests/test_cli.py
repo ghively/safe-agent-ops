@@ -1,11 +1,15 @@
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from safe_ops.cli import main
+
+# Saved audit heads go to a throwaway folder during tests, never the real state folder.
+os.environ.setdefault("SAFE_OPS_HEAD_DIR", tempfile.mkdtemp(prefix="safe-ops-test-heads-"))
 
 
 def run(*argv):
@@ -81,7 +85,9 @@ class CliTests(unittest.TestCase):
             head = out.split("head: ", 1)[1].split()[0]
             log = Path(home) / "audit.jsonl"
             log.write_text("\n".join(log.read_text().splitlines()[:1]) + "\n")
-            self.assertEqual(run("--home", home, "audit", "--verify")[0], 0)
+            code, out = run("--home", home, "audit", "--verify")
+            self.assertEqual(code, 1, "the saved head catches the cut with no extra flag")
+            self.assertIn("cut off the end", out)
             code, out = run("--home", home, "audit", "--verify", "--expect-head", head)
             self.assertEqual(code, 1)
             self.assertIn("cut off the end", out)
