@@ -181,7 +181,7 @@ def _command(gw: Gateway, args: argparse.Namespace) -> int:
                 print(json.dumps(entry, sort_keys=True))
         print(f"verify: {'OK' if ok else 'BROKEN'}, {msg}")
         if ok:
-            print(f"head: {gw.audit.head()}  (keep this somewhere else to catch truncation later)")
+            print(f"head: {gw.audit.head()}  (also saved outside the audit folder; verify checks against it)")
         return 0 if ok else 1
     if args.cmd == "state":
         print(json.dumps(gw.env.state(), indent=2))

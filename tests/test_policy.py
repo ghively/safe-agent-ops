@@ -1,7 +1,12 @@
+import os
+import tempfile
 import unittest
 
 from safe_ops.environment import MockEnvironment
 from safe_ops.policy import Outcome, Policy, PolicyError, decide
+
+# Saved audit heads go to a throwaway folder during tests, never the real state folder.
+os.environ.setdefault("SAFE_OPS_HEAD_DIR", tempfile.mkdtemp(prefix="safe-ops-test-heads-"))
 
 
 class DecideTests(unittest.TestCase):

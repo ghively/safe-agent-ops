@@ -12,6 +12,7 @@ same result on every machine. The gateway does not care who wrote the request.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -58,6 +59,8 @@ def heading(text: str) -> None:
 def run(policy_path: str | None = None, interactive: bool = False, keep: str | None = None) -> int:
     policy = Policy.load(policy_path) if policy_path else Policy.load()
     home = Path(keep) if keep else Path(tempfile.mkdtemp(prefix="safe-ops-demo-"))
+    # The demo is throwaway: keep its saved audit head out of the real state folder.
+    os.environ.setdefault("SAFE_OPS_HEAD_DIR", tempfile.mkdtemp(prefix="safe-ops-demo-heads-"))
     if keep:
         shutil.rmtree(home, ignore_errors=True)
     gw = Gateway(policy, home)

@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -6,6 +7,9 @@ from pathlib import Path
 
 from safe_ops.gateway import BLOCKED, EXECUTED_STATUS, REFUSED, WAITING, Gateway
 from safe_ops.policy import Policy
+
+# Saved audit heads go to a throwaway folder during tests, never the real state folder.
+os.environ.setdefault("SAFE_OPS_HEAD_DIR", tempfile.mkdtemp(prefix="safe-ops-test-heads-"))
 
 
 class Clock:

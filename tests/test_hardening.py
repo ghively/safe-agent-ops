@@ -11,6 +11,9 @@ from pathlib import Path
 from safe_ops.gateway import BLOCKED, EXECUTED_STATUS, FAILED_STATUS, REFUSED, WAITING, Gateway
 from safe_ops.policy import DEFAULT_POLICY, Policy, PolicyError
 
+# Saved audit heads go to a throwaway folder during tests, never the real state folder.
+os.environ.setdefault("SAFE_OPS_HEAD_DIR", tempfile.mkdtemp(prefix="safe-ops-test-heads-"))
+
 ROOT = Path(__file__).resolve().parent.parent
 
 

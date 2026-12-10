@@ -1,3 +1,4 @@
+import os
 import tempfile
 import time
 import unittest
@@ -7,6 +8,9 @@ from safe_ops.environment import ActionFailed, MockEnvironment
 from safe_ops.executor import Executor, TimedOut, Unauthorized
 from safe_ops.gateway import EXECUTED_STATUS, REFUSED, WAITING, Gateway
 from safe_ops.policy import Policy
+
+# Saved audit heads go to a throwaway folder during tests, never the real state folder.
+os.environ.setdefault("SAFE_OPS_HEAD_DIR", tempfile.mkdtemp(prefix="safe-ops-test-heads-"))
 
 SCALE = {"service": "checkout", "env": "prod", "replicas": 6}
 
