@@ -188,7 +188,7 @@ python3 -m safe_ops reset                                    # start over (delet
 | `safe_ops/audit.py` | The hash-chained audit trail and its integrity check |
 | `safe_ops/environment.py` | The pretend infrastructure. It has no safety rules of its own, on purpose |
 | `safe_ops/demo.py` | The one-command walkthrough |
-| `tests/` | 77 tests covering each rule, each approval rule, the executor, the CLI, tamper detection, hostile input, policy typos and parallel approves |
+| `tests/` | 83 tests covering each rule, each approval rule, the executor, the CLI, tamper detection, hostile input, policy typos and parallel approves |
 
 Standard library only. Tests run with `python3 -m unittest discover -s tests`
 (or `pytest`). CI lints with ruff and runs the tests, the demo and a policy
