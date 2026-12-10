@@ -37,8 +37,13 @@ What the gateway enforces:
   marks the action as one that can't honestly be undone (a restart, a new secret).
 - **Audit trail:** every decision is written to a log where each line is
   chained to the one before it, so editing, deleting or reordering history is
-  detectable. Cutting lines off the end is caught too, if you keep the latest
-  head (printed by `audit`) somewhere the agent can't write.
+  detectable. Cutting lines off the end is caught too: every write saves the
+  latest head to a file outside the audit folder, and `verify()` (and
+  `audit --verify`) checks the log against it. The head file lives in
+  `$SAFE_OPS_HEAD_DIR`, else `$XDG_STATE_HOME/safe-ops/heads`, else
+  `~/.local/state/safe-ops/heads`; a head path inside the audit folder is
+  refused. If the head file is missing, only the chain is checked. Point that
+  folder somewhere the agent can't write.
 
 Everything runs against a pretend environment for "Larkspur Labs", a made-up company
 with no link to any real business of that name, and all data is made up. There are
