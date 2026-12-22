@@ -1,9 +1,11 @@
 """Stale approvals, hostile inputs, policy typos, a broken audit trail and parallel approves."""
 
+import fcntl
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path
@@ -199,7 +201,47 @@ class AuditFailsClosedTests(Base):
         self.assertEqual([e["event"] for e in self.gw.audit.entries()], ["executing", "executed"])
 
 
-class ParallelApproveTests(Base):
+class ParallelWorkTests(Base):
+    def test_every_gateway_operation_waits_for_the_lock(self):
+        req = self.scale(6)
+        spare = self.scale(7)
+        scale = {"service": "checkout", "env": "prod", "replicas": 8}
+        operations = [("approve", (req, "alice")), ("deny", (spare, "bob")), ("undo", ("RUN-0001", "bob")),
+                      ("submit", ("ops-bot", "scale_service", scale)), ("preview", ("ops-bot", "scale_service", scale))]
+        for name, args in operations:
+            with self.subTest(operation=name):
+                before = (len(self.gw.audit.entries()), self.replicas())
+                worker = threading.Thread(target=getattr(self.gw, name), args=args)
+                with self.gw.lock_path.open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    worker.start()
+                    worker.join(0.3)
+                    self.assertTrue(worker.is_alive(), f"{name} went ahead without the lock")
+                    self.assertEqual((len(self.gw.audit.entries()), self.replicas()), before)
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+
+    def test_direct_executor_calls_do_not_break_the_audit_chain(self):
+        script = (
+            "import sys\n"
+            "from safe_ops.executor import Unauthorized\n"
+            "from safe_ops.gateway import Gateway\n"
+            "from safe_ops.policy import Policy\n"
+            "gw = Gateway(Policy.load(), sys.argv[1])\n"
+            "for _ in range(25):\n"
+            "    if sys.argv[2] == 'gateway':\n"
+            "        gw.submit('ops-bot', 'list_services', {'env': 'prod'})\n"
+            "        continue\n"
+            "    try:\n"
+            "        gw.executor.run('delete_database', {'database': 'orders', 'env': 'prod'}, None)\n"
+            "    except Unauthorized:\n"
+            "        pass\n")
+        procs = [subprocess.Popen([sys.executable, "-c", script, str(self.home), who], cwd=ROOT,
+                                  stderr=subprocess.PIPE, text=True) for who in ("gateway", "agent")]
+        for proc in procs:
+            self.assertEqual(proc.communicate(timeout=60)[1], "")
+        self.assertEqual(self.gw.audit.verify(), (True, "all 75 entries intact"))
+
     def test_parallel_approves_run_the_request_once(self):
         req = self.scale(6)
         cmd = [sys.executable, "-m", "safe_ops", "--home", str(self.home), "approve", req, "--as", "alice"]
