@@ -41,9 +41,11 @@ What the gateway enforces:
   latest head to a file outside the audit folder, and `verify()` (and
   `audit --verify`) checks the log against it. The head file lives in
   `$SAFE_OPS_HEAD_DIR`, else `$XDG_STATE_HOME/safe-ops/heads`, else
-  `~/.local/state/safe-ops/heads`; a head path inside the audit folder is
-  refused. If the head file is missing, only the chain is checked. Point that
-  folder somewhere the agent can't write.
+  `~/.local/state/safe-ops/heads`; a head path anywhere inside the audit folder
+  is refused. The same check runs before each new line, so a log that was cut or
+  edited stops all work until a person looks at it and runs `reset`. If the head
+  file is missing, only the chain is checked. Point that folder somewhere the
+  agent can't write.
 
 Everything runs against a pretend environment for "Larkspur Labs", a made-up company
 with no link to any real business of that name, and all data is made up. There are
@@ -51,7 +53,8 @@ no servers, cloud accounts, API keys or credentials anywhere in this repo.
 
 ## Run it in one command
 
-You need Python 3.11 or newer and nothing else. No installs, no keys.
+You need Python 3.11 or newer on Linux or macOS (on Windows, use WSL) and nothing
+else. No installs, no keys.
 
 ```bash
 git clone https://github.com/ghively/safe-agent-ops && cd safe-agent-ops
@@ -59,6 +62,7 @@ python3 -m safe_ops demo
 ```
 
 Want to make the approval decision yourself? Run `python3 -m safe_ops demo --interactive`.
+Only an approver's name approves. Enter, `n`, `no` or no input at all denies.
 
 ## What you'll see
 
@@ -129,7 +133,9 @@ flowchart LR
 The agent never talks to the environment directly. It can only ask the gateway.
 The gateway asks the policy, then runs, queues or blocks the request, and writes
 what happened to the audit trail either way. Before anything runs it writes an
-`executing` line; if the trail can't be written, nothing runs. When something is cleared to run,
+`executing` line; if the trail can't be written, nothing runs. If recording fails
+after a change was made, the result says so (`executed_not_recorded`) instead of
+reporting a failure. When something is cleared to run,
 the gateway hands the executor a ticket for that exact request. Without one, the
 executor refuses and logs the attempt.
 
@@ -137,7 +143,9 @@ The policy checks run in this order, and the first one that fails gives the reas
 
 0. Is the request well formed? Agent and action are text, inputs are short text
    or whole numbers of at most nine digits. Anything else (a list, `None`, a
-   5000-digit number, `²`) is refused and logged, never a crash.
+   5000-digit number, `²`) is refused and logged, never a crash. So is text with
+   control or invisible characters (newlines, terminal escapes, direction marks),
+   which could change what an approver sees.
 1. Is the agent listed in the policy?
 2. Is the action in the catalog of approved actions?
 3. Is the action forbidden?
@@ -173,7 +181,7 @@ python3 -m safe_ops undo RUN-0001 --as bob                   # put it back (appr
 python3 -m safe_ops state                                    # see the pretend environment change
 python3 -m safe_ops audit                                    # every decision, chained, plus the current head
 python3 -m safe_ops audit --verify --expect-head 12:ab12...  # later: also catches lines cut off the end
-python3 -m safe_ops reset                                    # start over (deletes only its own state files)
+python3 -m safe_ops reset                                    # start over (deletes only its own state files and saved head)
 ```
 
 ## What's in the repo
@@ -188,7 +196,7 @@ python3 -m safe_ops reset                                    # start over (delet
 | `safe_ops/audit.py` | The hash-chained audit trail and its integrity check |
 | `safe_ops/environment.py` | The pretend infrastructure. It has no safety rules of its own, on purpose |
 | `safe_ops/demo.py` | The one-command walkthrough |
-| `tests/` | 83 tests covering each rule, each approval rule, the executor, the CLI, tamper detection, hostile input, policy typos and parallel approves |
+| `tests/` | 112 tests covering each rule, each approval rule, the executor, the CLI, the interactive demo, tamper detection, hostile input, policy typos, failed records and parallel work |
 
 Standard library only. Tests run with `python3 -m unittest discover -s tests`
 (or `pytest`). CI lints with ruff and runs the tests, the demo and a policy
