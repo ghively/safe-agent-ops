@@ -100,6 +100,25 @@ class HostileInputTests(Base):
             with self.subTest(case=i):
                 self.assert_blocked(agent, action, params)
 
+    def test_long_names_are_refused_and_logged_short(self):
+        self.assert_blocked("a" * 5000, "restart_service", {})
+        self.assert_blocked("ops-bot", "a" * 5000, {})
+        for entry in self.gw.audit.entries():
+            self.assertIn("at most 200 characters", entry["reason"])
+            self.assertLessEqual(max(len(entry["agent"]), len(entry["action"])), 200)
+
+    def test_text_that_could_redraw_the_approvers_screen_is_refused(self):
+        good = {"service": "checkout", "env": "prod"}
+        for ch in ("\n", "\r", "\x1b", "\t", "\x00", "\x9b", "\u202e", "\u200b", "\u2028", "\u2029", "\udc80"):
+            with self.subTest(ch=ascii(ch)):
+                self.assert_blocked("ops-bot", "deploy_version", {**good, "version": f"2.3.2{ch}REQ-0002"})
+                self.assert_blocked("ops-bot", "deploy_version", {**good, f"ver{ch}sion": "2.3.2"})
+                self.assert_blocked(f"ops-bot{ch}", "deploy_version", {**good, "version": "2.3.2"})
+                self.assert_blocked("ops-bot", f"deploy_version{ch}", {**good, "version": "2.3.2"})
+                for entry in self.gw.audit.entries()[-4:]:
+                    self.assertIn("control or invisible characters", entry["reason"])
+        self.assertEqual(self.gw.approvals.pending(), [])
+
     def test_cli_refuses_odd_digits_with_a_reason(self):
         from tests.test_cli import run
         code, out = run("--home", str(self.home), "request", "ops-bot", "scale_service",

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import tomllib
+import unicodedata
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -223,21 +224,33 @@ def _label(value: Any) -> str:
     return value[:MAX_TEXT] if isinstance(value, str) else f"<{type(value).__name__}>"
 
 
+def _hidden(text: str) -> bool:
+    """True if text holds characters that change how a line is shown: newlines, escapes, direction marks."""
+    return any(unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for ch in text)
+
+
 def request_problem(agent: Any, action: Any, params: Any) -> str | None:
     """Why a request is malformed, or None. Bounds sizes so nothing downstream can choke."""
     if not isinstance(agent, str) or not isinstance(action, str):
         return "agent and action must be text"
     if len(agent) > MAX_TEXT or len(action) > MAX_TEXT:
         return f"agent and action must be at most {MAX_TEXT} characters"
+    # An approver reads this text, so it must not be able to draw extra lines or hide any.
+    if _hidden(agent) or _hidden(action):
+        return "agent and action must not contain control or invisible characters"
     if not isinstance(params, dict):
         return f"inputs must be a set of key=value pairs, got {type(params).__name__}"
     for key, value in params.items():
         if not isinstance(key, str) or len(key) > MAX_TEXT:
             return "input names must be short text"
+        if _hidden(key):
+            return "input names must not contain control or invisible characters"
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             return f"input {key!r} must be text or a whole number, got {type(value).__name__}"
         if isinstance(value, str) and len(value) > MAX_TEXT:
             return f"input {key!r} is longer than {MAX_TEXT} characters"
+        if isinstance(value, str) and _hidden(value):
+            return f"input {key!r} must not contain control or invisible characters"
         if isinstance(value, int) and abs(value) > MAX_INT:
             return f"input {key!r} is outside the range -{MAX_INT} to {MAX_INT}"
     return None
