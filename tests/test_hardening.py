@@ -1,14 +1,18 @@
-"""Stale approvals, hostile inputs, policy typos, a broken audit trail and parallel approves."""
+"""Stale approvals, hostile inputs, policy typos, broken records and parallel work."""
 
+import fcntl
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from safe_ops.gateway import BLOCKED, EXECUTED_STATUS, FAILED_STATUS, REFUSED, WAITING, Gateway
+from safe_ops.audit import AuditError
+from safe_ops.gateway import BLOCKED, EXECUTED_STATUS, FAILED_STATUS, REFUSED, UNRECORDED, WAITING, Gateway
 from safe_ops.policy import DEFAULT_POLICY, Policy, PolicyError
 
 # Saved audit heads go to a throwaway folder during tests, never the real state folder.
@@ -56,6 +60,20 @@ class StaleApprovalTests(Base):
         self.assertEqual(req.preview, {"envs.prod.services.checkout.replicas": [3, 4]})
         self.assertIn("approval_refused", [e["event"] for e in self.gw.audit.entries()])
 
+    def test_state_changing_during_the_approval_stops_the_run(self):
+        # The state moves after approve() compared the dry run but before the executor saves.
+        req = self.scale(4)
+        real = self.gw.executor.issue_ticket
+
+        def state_moves_first(action, params):
+            self.gw.env.run("scale_service", {"service": "checkout", "env": "prod", "replicas": 10})
+            return real(action, params)
+        with mock.patch.object(self.gw.executor, "issue_ticket", state_moves_first):
+            r = self.gw.approve(req, "alice")
+        self.assertEqual(r.status, FAILED_STATUS)
+        self.assertIn("nothing was changed", r.message)
+        self.assertEqual(self.replicas(), 10)
+
     def test_one_approvers_refusal_cannot_rebind_another_approvers_yes(self):
         # Alice reads the queue and sees 3 -> 4. Meanwhile the state moves to 10, and
         # bob's approve is refused. Alice's later yes must not run 10 -> 4, which
@@ -99,6 +117,25 @@ class HostileInputTests(Base):
         for i, (agent, action, params) in enumerate(cases):
             with self.subTest(case=i):
                 self.assert_blocked(agent, action, params)
+
+    def test_long_names_are_refused_and_logged_short(self):
+        self.assert_blocked("a" * 5000, "restart_service", {})
+        self.assert_blocked("ops-bot", "a" * 5000, {})
+        for entry in self.gw.audit.entries():
+            self.assertIn("at most 200 characters", entry["reason"])
+            self.assertLessEqual(max(len(entry["agent"]), len(entry["action"])), 200)
+
+    def test_text_that_could_redraw_the_approvers_screen_is_refused(self):
+        good = {"service": "checkout", "env": "prod"}
+        for ch in ("\n", "\r", "\x1b", "\t", "\x00", "\x9b", "\u202e", "\u200b", "\u2028", "\u2029", "\udc80"):
+            with self.subTest(ch=ascii(ch)):
+                self.assert_blocked("ops-bot", "deploy_version", {**good, "version": f"2.3.2{ch}REQ-0002"})
+                self.assert_blocked("ops-bot", "deploy_version", {**good, f"ver{ch}sion": "2.3.2"})
+                self.assert_blocked(f"ops-bot{ch}", "deploy_version", {**good, "version": "2.3.2"})
+                self.assert_blocked("ops-bot", f"deploy_version{ch}", {**good, "version": "2.3.2"})
+                for entry in self.gw.audit.entries()[-4:]:
+                    self.assertIn("control or invisible characters", entry["reason"])
+        self.assertEqual(self.gw.approvals.pending(), [])
 
     def test_cli_refuses_odd_digits_with_a_reason(self):
         from tests.test_cli import run
@@ -180,7 +217,124 @@ class AuditFailsClosedTests(Base):
         self.assertEqual([e["event"] for e in self.gw.audit.entries()], ["executing", "executed"])
 
 
-class ParallelApproveTests(Base):
+class RecordFailureTests(Base):
+    """A damaged record found first stops the work. One found too late must not read as "nothing happened"."""
+
+    def restart(self):
+        return self.gw.submit("ops-bot", "restart_service", {"service": "checkout", "env": "staging"})
+
+    def restarts(self):
+        return self.gw.env.state()["envs"]["staging"]["services"]["checkout"]["restarts"]
+
+    def audit_fails_at(self, event):
+        real = self.gw.audit.record
+
+        def record(name, **fields):
+            if name == event:
+                raise AuditError("audit trail cannot be written: disk full")
+            return real(name, **fields)
+        return mock.patch.object(self.gw.audit, "record", record)
+
+    def test_damaged_run_record_stops_the_work_before_it_starts(self):
+        for text in ("{bad", "{}", "[1]"):
+            with self.subTest(text=text):
+                (self.home / "runs.json").write_text(text)
+                r = self.restart()
+                self.assertEqual(r.status, FAILED_STATUS)
+                self.assertIn("nothing was changed", r.message)
+                self.assertEqual(self.restarts(), 0)
+                self.assertEqual(self.gw.undo("RUN-0001", "bob").status, REFUSED)
+
+    def test_damaged_run_record_closes_an_approved_request(self):
+        req = self.scale(6)
+        (self.home / "runs.json").write_text("{bad")
+        self.assertEqual(self.gw.approve(req, "alice").status, FAILED_STATUS)
+        self.assertEqual(self.replicas(), 3)
+        self.assertEqual(self.gw.approvals.get(req).status, "failed")
+
+    def test_audit_failure_after_the_change_says_the_change_was_made(self):
+        with self.audit_fails_at("executed"):
+            r = self.restart()
+        self.assertEqual(self.restarts(), 1)
+        self.assertEqual(r.status, UNRECORDED)
+        self.assertIn("the change was made", r.message)
+        self.assertIn("disk full", r.message)
+        self.assertEqual(r.run_id, "RUN-0001")
+
+    def test_run_record_failure_after_the_change_is_still_audited(self):
+        req = self.scale(6)
+        with mock.patch("safe_ops.gateway.save_runs", side_effect=OSError("disk full")):
+            r = self.gw.approve(req, "alice")
+        self.assertEqual(self.replicas(), 6)
+        self.assertEqual(r.status, UNRECORDED)
+        self.assertIn("the change was made", r.message)
+        self.assertEqual(self.gw.approvals.get(req).status, "executed")
+        self.assertEqual(self.gw.audit.entries()[-1]["event"], "executed")
+
+    def test_queue_failure_after_the_change_says_the_change_was_made(self):
+        req = self.scale(6)
+        real = self.gw.approvals.update
+
+        def update(item):
+            if item.status == "executed":
+                raise OSError("disk full")
+            real(item)
+        with mock.patch.object(self.gw.approvals, "update", update):
+            r = self.gw.approve(req, "alice")
+        self.assertEqual(self.replicas(), 6)
+        self.assertEqual(r.status, UNRECORDED)
+        self.assertEqual(self.gw.approve(req, "bob").status, REFUSED)
+
+    def test_audit_failure_after_an_undo_says_it_was_undone(self):
+        run_id = self.gw.approve(self.scale(6), "alice").run_id
+        with self.audit_fails_at("undone"):
+            r = self.gw.undo(run_id, "bob")
+        self.assertEqual(self.replicas(), 3)
+        self.assertEqual(r.status, UNRECORDED)
+        self.assertIn("was undone", r.message)
+
+
+class ParallelWorkTests(Base):
+    def test_every_gateway_operation_waits_for_the_lock(self):
+        req = self.scale(6)
+        spare = self.scale(7)
+        scale = {"service": "checkout", "env": "prod", "replicas": 8}
+        operations = [("approve", (req, "alice")), ("deny", (spare, "bob")), ("undo", ("RUN-0001", "bob")),
+                      ("submit", ("ops-bot", "scale_service", scale)), ("preview", ("ops-bot", "scale_service", scale))]
+        for name, args in operations:
+            with self.subTest(operation=name):
+                before = (len(self.gw.audit.entries()), self.replicas())
+                worker = threading.Thread(target=getattr(self.gw, name), args=args)
+                with self.gw.lock_path.open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    worker.start()
+                    worker.join(0.3)
+                    self.assertTrue(worker.is_alive(), f"{name} went ahead without the lock")
+                    self.assertEqual((len(self.gw.audit.entries()), self.replicas()), before)
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+
+    def test_direct_executor_calls_do_not_break_the_audit_chain(self):
+        script = (
+            "import sys\n"
+            "from safe_ops.executor import Unauthorized\n"
+            "from safe_ops.gateway import Gateway\n"
+            "from safe_ops.policy import Policy\n"
+            "gw = Gateway(Policy.load(), sys.argv[1])\n"
+            "for _ in range(25):\n"
+            "    if sys.argv[2] == 'gateway':\n"
+            "        gw.submit('ops-bot', 'list_services', {'env': 'prod'})\n"
+            "        continue\n"
+            "    try:\n"
+            "        gw.executor.run('delete_database', {'database': 'orders', 'env': 'prod'}, None)\n"
+            "    except Unauthorized:\n"
+            "        pass\n")
+        procs = [subprocess.Popen([sys.executable, "-c", script, str(self.home), who], cwd=ROOT,
+                                  stderr=subprocess.PIPE, text=True) for who in ("gateway", "agent")]
+        for proc in procs:
+            self.assertEqual(proc.communicate(timeout=60)[1], "")
+        self.assertEqual(self.gw.audit.verify(), (True, "all 75 entries intact"))
+
     def test_parallel_approves_run_the_request_once(self):
         req = self.scale(6)
         cmd = [sys.executable, "-m", "safe_ops", "--home", str(self.home), "approve", req, "--as", "alice"]

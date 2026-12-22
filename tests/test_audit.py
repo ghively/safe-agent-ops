@@ -1,10 +1,12 @@
+import fcntl
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
-from safe_ops.audit import AuditLog
+from safe_ops.audit import AuditError, AuditLog
 
 # Saved audit heads go to a throwaway folder during tests, never the real state folder.
 os.environ.setdefault("SAFE_OPS_HEAD_DIR", tempfile.mkdtemp(prefix="safe-ops-test-heads-"))
@@ -51,7 +53,9 @@ class AuditTests(unittest.TestCase):
     def test_deleted_line_is_caught(self):
         lines = self.lines(); del lines[2]
         self.write(lines)
-        self.assertFalse(self.log.verify()[0])
+        ok, msg = self.log.verify()
+        self.assertFalse(ok)
+        self.assertIn("line 3: sequence number is 4, expected 3", msg)
 
     def test_reordered_lines_are_caught(self):
         lines = self.lines(); lines[1], lines[2] = lines[2], lines[1]
@@ -74,9 +78,9 @@ class AuditTests(unittest.TestCase):
         self.assertNotIn(self.log.head_path.name, [p.name for p in self.log.path.parent.iterdir()])
 
     def test_head_file_inside_the_audit_folder_is_refused(self):
-        from safe_ops.audit import AuditError
-        with self.assertRaises(AuditError):
-            AuditLog(self.log.path, head_path=self.log.path.parent / "head.txt")
+        for place in ("head.txt", "heads/deeper/head.txt"):
+            with self.subTest(place=place), self.assertRaises(AuditError):
+                AuditLog(self.log.path, head_path=self.log.path.parent / place)
 
     def test_full_rewrite_with_fresh_hashes_is_caught_by_default(self):
         import hashlib
@@ -121,6 +125,49 @@ class AuditTests(unittest.TestCase):
         ok, msg = self.log.verify(expected_head=head)
         self.assertFalse(ok)
         self.assertIn("does not match", msg)
+
+    def assert_refuses_to_go_on(self):
+        head, text = self.log.saved_head(), self.log.path.read_text() if self.log.path.exists() else None
+        for _ in range(2):  # it stays refused; one refused attempt must not reset anything
+            with self.assertRaisesRegex(AuditError, "failed its check"):
+                self.log.record("executed", agent="bot", n=5)
+        self.assertEqual(self.log.saved_head(), head)
+        self.assertEqual(self.log.path.read_text() if self.log.path.exists() else None, text)
+
+    def test_nothing_is_added_to_a_log_that_was_cut(self):
+        self.write(self.lines()[:1])
+        self.assert_refuses_to_go_on()
+
+    def test_nothing_is_added_after_the_log_was_deleted(self):
+        self.log.path.unlink()
+        self.assert_refuses_to_go_on()
+
+    def test_nothing_is_added_to_a_log_that_was_edited(self):
+        self.write([self.lines()[0].replace('"bot"', '"cat"'), *self.lines()[1:]])
+        self.assert_refuses_to_go_on()
+
+    def test_damaged_lines_and_heads_are_reported_not_raised(self):
+        for head in ("\u00b2:ab", "9" * 5000 + ":ab", "4", ":ab"):
+            ok, msg = self.log.verify(expected_head=head)
+            self.assertFalse(ok)
+            self.assertIn("SEQ:HASH", msg)
+        for line in ("[]", "7", "null"):
+            with self.subTest(line=line):
+                self.write([*self.lines()[:4], line])
+                self.assertEqual(self.log.verify(), (False, "line 5: is not an audit entry"))
+        self.log.path.write_bytes(b"\xff\xfe\n")
+        self.assertFalse(self.log.verify()[0])
+
+    def test_a_writer_waits_for_the_lock(self):
+        writer = threading.Thread(target=self.log.record, args=("executed",))
+        with self.log.lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            writer.start()
+            writer.join(0.3)
+            self.assertTrue(writer.is_alive(), "the writer went ahead without the lock")
+            self.assertEqual(len(self.lines()), 4)
+        writer.join(10)
+        self.assertEqual(self.log.verify(), (True, "all 5 entries intact"))
 
 
 if __name__ == "__main__":

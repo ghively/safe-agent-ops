@@ -13,31 +13,42 @@ import re
 from pathlib import Path
 
 from . import demo
-from .audit import AuditError
+from .audit import LOCK_SUFFIX, AuditError, AuditLog, default_head_path
+from .environment import ActionFailed
 from .gateway import LOCK_FILE, Gateway
 from .policy import DEFAULT_POLICY, Policy, PolicyError
 
 
-def _params(pairs: list[str]) -> dict:
+def _params(policy: Policy, action: str, pairs: list[str]) -> dict:
+    """Turn key=value words into inputs. Only inputs with a numeric limit become numbers, so version=007 stays text."""
+    rule = policy.actions.get(action)
+    numeric = rule.limits if rule else {}
     out = {}
     for pair in pairs:
         if "=" not in pair:
             raise SystemExit(f"inputs look like key=value, got {pair!r}")
         key, value = pair.split("=", 1)
-        out[key] = int(value) if re.fullmatch(r"-?[0-9]{1,9}", value) else value
+        out[key] = int(value) if key in numeric and re.fullmatch(r"-?[0-9]{1,9}", value) else value
     return out
 
 
-STATE_FILES = ("environment.json", "audit.jsonl", "approvals.json", "runs.json", LOCK_FILE)
+AUDIT_FILE = "audit.jsonl"
+STATE_FILES = ("environment.json", AUDIT_FILE, "approvals.json", "runs.json", LOCK_FILE, AUDIT_FILE + LOCK_SUFFIX)
 
 
 def _reset(home: Path) -> int:
     """Delete only the files this tool writes, never a whole folder it didn't make.
 
-    `--home ~ reset` must not be able to wipe someone's home directory.
+    `--home ~ reset` must not be able to wipe someone's home directory. The saved
+    audit head goes too, or the next trail would be checked against the old one.
     """
+    head = default_head_path(home / AUDIT_FILE)
     if not home.exists():
-        print(f"nothing to clear at {home}")
+        if head.exists():
+            head.unlink()
+            print(f"cleared the saved audit head of {home}, whose folder was already gone")
+        else:
+            print(f"nothing to clear at {home}")
         return 0
     if not home.is_dir():
         print(f"refusing to reset: {home} is not a folder")
@@ -46,10 +57,14 @@ def _reset(home: Path) -> int:
     if strangers:
         print(f"refusing to reset: {home} holds files this tool didn't make: {', '.join(strangers[:5])}")
         return 2
+    ok, why = AuditLog(home / AUDIT_FILE).verify()
+    if not ok:
+        print(f"warning: the audit trail being cleared did not pass its check: {why}")
     for name in STATE_FILES:
         (home / name).unlink(missing_ok=True)
     home.rmdir()
-    print(f"cleared {home}")
+    head.unlink(missing_ok=True)
+    print(f"cleared {home} and its saved audit head")
     return 0
 
 
@@ -134,13 +149,11 @@ def main(argv: list[str] | None = None) -> int:
               f"(a yes expires after {policy.approval_ttl_minutes} min)")
         return 0
 
-    if args.cmd == "reset":
-        return _reset(Path(args.home))
-
-    gw = Gateway(policy, Path(args.home))
     try:
-        return _command(gw, args)
-    except AuditError as exc:
+        if args.cmd == "reset":
+            return _reset(Path(args.home))
+        return _command(Gateway(policy, Path(args.home)), args)
+    except (AuditError, ActionFailed) as exc:
         print(f"refused: {exc}")
         return 2
 
@@ -148,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
 def _command(gw: Gateway, args: argparse.Namespace) -> int:
 
     if args.cmd == "check":
-        print(json.dumps(gw.preview(args.agent, args.action, _params(args.inputs)), indent=2))
+        print(json.dumps(gw.preview(args.agent, args.action, _params(gw.policy, args.action, args.inputs)), indent=2))
         return 0
     if args.cmd == "undo":
         return _print(gw.undo(args.run_id, args.who))
@@ -160,7 +173,7 @@ def _command(gw: Gateway, args: argparse.Namespace) -> int:
         return 0
 
     if args.cmd == "request":
-        return _print(gw.submit(args.agent, args.action, _params(args.inputs)))
+        return _print(gw.submit(args.agent, args.action, _params(gw.policy, args.action, args.inputs)))
     if args.cmd == "approve":
         return _print(gw.approve(args.request_id, args.who))
     if args.cmd == "deny":
@@ -170,15 +183,19 @@ def _command(gw: Gateway, args: argparse.Namespace) -> int:
         if not items:
             print("nothing waiting")
         for req in items:
-            inputs = " ".join(f"{k}={v}" for k, v in req.params.items())
+            # Agent text is quoted, so it can't pass for the gateway's own words.
+            inputs = " ".join(f"{k}={json.dumps(v)}" for k, v in req.params.items())
             print(f"{req.id}  {req.agent} -> {req.action} {inputs}  (expires {req.expires_at})")
             print(f"         would change: {json.dumps(req.preview)}")
         return 0
     if args.cmd == "audit":
         ok, msg = gw.audit.verify(args.expect_head)
         if not args.verify:
-            for entry in gw.audit.entries():
-                print(json.dumps(entry, sort_keys=True))
+            try:
+                for entry in gw.audit.entries():
+                    print(json.dumps(entry, sort_keys=True))
+            except ValueError:
+                print("the entries can't be listed because the file is damaged")
         print(f"verify: {'OK' if ok else 'BROKEN'}, {msg}")
         if ok:
             print(f"head: {gw.audit.head()}  (also saved outside the audit folder; verify checks against it)")

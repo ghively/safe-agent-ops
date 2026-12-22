@@ -112,6 +112,18 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(r.status, REFUSED)
         self.assertEqual(self.prod_replicas(), 3)
 
+    def test_request_edited_together_with_its_preview_will_not_run(self):
+        req = self.queue_scale(replicas=4)
+        path = self.home / "approvals.json"
+        items = json.loads(path.read_text())
+        items[0]["params"]["replicas"] = 10
+        items[0]["preview"] = {"envs.prod.services.checkout.replicas": [3, 10]}
+        path.write_text(json.dumps(items))
+        r = self.gw.approve(req, "alice")
+        self.assertEqual(r.status, REFUSED)
+        self.assertIn("changed after it was made", r.message)
+        self.assertEqual(self.prod_replicas(), 3)
+
     def test_policy_tightened_before_approval_wins(self):
         req = self.queue_scale()
         stricter = Policy.load()

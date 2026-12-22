@@ -12,19 +12,26 @@ The head file lives under $SAFE_OPS_HEAD_DIR, or the user's state folder
 ($XDG_STATE_HOME/safe-ops/heads, normally ~/.local/state/safe-ops/heads). Point
 it at a place the agent can't write. You can still pass your own copy with
 `verify(expected_head=...)`.
+
+`record()` runs the same check before it adds a line, so a log that was cut or
+edited is refused, not extended. It stays refused until a person looks at it and
+starts a new trail with `reset`.
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 GENESIS = "0" * 64
+LOCK_SUFFIX = ".lock"
 
 
 class AuditError(RuntimeError):
@@ -46,17 +53,21 @@ def default_head_dir() -> Path:
     return Path(state) / "safe-ops" / "heads"
 
 
+def default_head_path(log_path: str | Path) -> Path:
+    """One head file per log, named after the log's full path."""
+    name = hashlib.sha256(str(Path(log_path).resolve()).encode()).hexdigest()[:32] + ".head"
+    return default_head_dir() / name
+
+
 class AuditLog:
     def __init__(self, path: str | Path, clock: Callable[[], datetime] | None = None,
                  head_path: str | Path | None = None):
         self.path = Path(path)
         self.clock = clock or (lambda: datetime.now(UTC))
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if head_path is None:  # one head file per log, named after the log's full path
-            name = hashlib.sha256(str(self.path.resolve()).encode()).hexdigest()[:32] + ".head"
-            head_path = default_head_dir() / name
-        self.head_path = Path(head_path)
-        if self.head_path.resolve().parent == self.path.resolve().parent:
+        self.head_path = Path(head_path) if head_path is not None else default_head_path(self.path)
+        self.lock_path = self.path.with_name(self.path.name + LOCK_SUFFIX)
+        if self.head_path.resolve().is_relative_to(self.path.resolve().parent):
             raise AuditError("the saved head must not live in the audit folder")
 
     def saved_head(self) -> str | None:
@@ -83,11 +94,19 @@ class AuditLog:
 
     def record(self, event: str, **fields: Any) -> dict[str, Any]:
         try:
-            return self._record(event, fields)
+            # Its own lock, because the executor also writes here without going through the gateway.
+            with self.lock_path.open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return self._record(event, fields)
         except (OSError, ValueError, TypeError) as exc:  # bad JSON on disk, or fields that won't serialize
             raise AuditError(f"audit trail cannot be written: {exc}") from exc
 
     def _record(self, event: str, fields: dict[str, Any]) -> dict[str, Any]:
+        # Check before adding: saving a new head over a cut log would hide the cut.
+        ok, why = self.verify()
+        if not ok:
+            raise AuditError(f"the audit trail failed its check, so nothing may run: {why}. "
+                             "Find out why before you start a new trail with 'reset'")
         existing = self.entries()
         prev = existing[-1]["hash"] if existing else GENESIS
         entry = {
@@ -114,16 +133,19 @@ class AuditLog:
     def verify(self, expected_head: str | None = None) -> tuple[bool, str]:
         """Check the chain, then check it against a head: the one passed in, or the saved one."""
         prev = GENESIS
-        try:
-            entries = self.entries()
-        except json.JSONDecodeError as exc:
-            return False, f"a line is not valid JSON ({exc})"
+        # Read the head before the log: a line added in between only makes the log longer, which is fine.
         if expected_head is None:
             try:
                 expected_head = self.saved_head()
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 return False, f"the saved head cannot be read ({exc})"
+        try:
+            entries = self.entries()
+        except ValueError as exc:
+            return False, f"a line is not valid JSON ({exc})"
         for i, entry in enumerate(entries, start=1):
+            if not isinstance(entry, dict):
+                return False, f"line {i}: is not an audit entry"
             if entry.get("seq") != i:
                 return False, (f"line {i}: sequence number is {entry.get('seq')}, expected {i} "
                                "(a line was removed or moved)")
@@ -134,7 +156,7 @@ class AuditLog:
             prev = entry["hash"]
         if expected_head is not None:
             seq, _, want = expected_head.partition(":")
-            if not seq.isdigit() or not want:
+            if not re.fullmatch(r"[0-9]{1,18}", seq) or not want:
                 return False, f"expected head should look like SEQ:HASH, got {expected_head!r}"
             n = int(seq)
             if n > len(entries):
