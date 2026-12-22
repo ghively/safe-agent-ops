@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from safe_ops.cli import main
+from safe_ops.policy import DEFAULT_POLICY
 
 # Saved audit heads go to a throwaway folder during tests, never the real state folder.
 os.environ.setdefault("SAFE_OPS_HEAD_DIR", tempfile.mkdtemp(prefix="safe-ops-test-heads-"))
@@ -121,6 +122,10 @@ class CliTests(unittest.TestCase):
                 code, out = run("--home", home, "state")
             self.assertEqual(code, 2)
             self.assertIn("must not live in the audit folder", out)
+            (Path(home) / "runs.json").write_text("{bad")
+            code, out = run("--home", home, "runs")
+            self.assertEqual(code, 2)
+            self.assertIn("cannot be read", out)
             (Path(home) / "audit.jsonl").write_text("{bad\n")
             code, out = run("--home", home, "audit")
             self.assertEqual(code, 1)
@@ -161,6 +166,39 @@ class CliTests(unittest.TestCase):
             code, out = run("--home", home, "audit", "--verify", "--expect-head", head)
             self.assertEqual(code, 1)
             self.assertIn("cut off the end", out)
+
+
+class InteractiveDemoTests(unittest.TestCase):
+    def demo(self, *answers):
+        """Run the interactive demo with these typed answers, then end of input."""
+        with mock.patch("builtins.input", side_effect=[*answers, EOFError]):
+            code, out = run("demo", "--interactive")
+        self.assertEqual(code, 0)
+        return out
+
+    def test_a_no_is_a_no(self):
+        for answers in (["no"], ["n"], ["NO"], [""], [], ["yes", "mallory"], ["ops-bot", "no"]):
+            with self.subTest(answers=answers):
+                out = self.demo(*answers)
+                self.assertIn("prod checkout replicas: 3 -> 3", out)
+                self.assertIn("is already denied", out)
+                self.assertNotIn("3 -> 6\n    prod", out)
+                self.assertNotIn("4. Undo", out)
+
+    def test_an_approver_name_approves_even_after_a_typo(self):
+        out = self.demo("bbo", "bob")
+        self.assertIn("'bbo' is not an approver", out)
+        self.assertIn("approved by bob", out)
+        self.assertIn("prod checkout replicas: 3 -> 6", out)
+
+    def test_demo_runs_under_a_policy_where_nothing_waits(self):
+        text = DEFAULT_POLICY.read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            relaxed = Path(tmp) / "policy.toml"
+            relaxed.write_text(text.replace("raise_risk = 1", "raise_risk = 0"))
+            code, out = run("--policy", str(relaxed), "demo")
+        self.assertEqual(code, 0)
+        self.assertIn("nothing had to wait", out)
 
 
 if __name__ == "__main__":
