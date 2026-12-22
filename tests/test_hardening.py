@@ -1,4 +1,4 @@
-"""Stale approvals, hostile inputs, policy typos, a broken audit trail and parallel approves."""
+"""Stale approvals, hostile inputs, policy typos, broken records and parallel work."""
 
 import fcntl
 import os
@@ -9,8 +9,10 @@ import threading
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from safe_ops.gateway import BLOCKED, EXECUTED_STATUS, FAILED_STATUS, REFUSED, WAITING, Gateway
+from safe_ops.audit import AuditError
+from safe_ops.gateway import BLOCKED, EXECUTED_STATUS, FAILED_STATUS, REFUSED, UNRECORDED, WAITING, Gateway
 from safe_ops.policy import DEFAULT_POLICY, Policy, PolicyError
 
 # Saved audit heads go to a throwaway folder during tests, never the real state folder.
@@ -57,6 +59,20 @@ class StaleApprovalTests(Base):
         # What the queue shows is never rewritten after it was queued.
         self.assertEqual(req.preview, {"envs.prod.services.checkout.replicas": [3, 4]})
         self.assertIn("approval_refused", [e["event"] for e in self.gw.audit.entries()])
+
+    def test_state_changing_during_the_approval_stops_the_run(self):
+        # The state moves after approve() compared the dry run but before the executor saves.
+        req = self.scale(4)
+        real = self.gw.executor.issue_ticket
+
+        def state_moves_first(action, params):
+            self.gw.env.run("scale_service", {"service": "checkout", "env": "prod", "replicas": 10})
+            return real(action, params)
+        with mock.patch.object(self.gw.executor, "issue_ticket", state_moves_first):
+            r = self.gw.approve(req, "alice")
+        self.assertEqual(r.status, FAILED_STATUS)
+        self.assertIn("nothing was changed", r.message)
+        self.assertEqual(self.replicas(), 10)
 
     def test_one_approvers_refusal_cannot_rebind_another_approvers_yes(self):
         # Alice reads the queue and sees 3 -> 4. Meanwhile the state moves to 10, and
@@ -199,6 +215,83 @@ class AuditFailsClosedTests(Base):
     def test_executing_is_logged_before_the_change(self):
         self.gw.submit("ops-bot", "restart_service", {"service": "checkout", "env": "staging"})
         self.assertEqual([e["event"] for e in self.gw.audit.entries()], ["executing", "executed"])
+
+
+class RecordFailureTests(Base):
+    """A damaged record found first stops the work. One found too late must not read as "nothing happened"."""
+
+    def restart(self):
+        return self.gw.submit("ops-bot", "restart_service", {"service": "checkout", "env": "staging"})
+
+    def restarts(self):
+        return self.gw.env.state()["envs"]["staging"]["services"]["checkout"]["restarts"]
+
+    def audit_fails_at(self, event):
+        real = self.gw.audit.record
+
+        def record(name, **fields):
+            if name == event:
+                raise AuditError("audit trail cannot be written: disk full")
+            return real(name, **fields)
+        return mock.patch.object(self.gw.audit, "record", record)
+
+    def test_damaged_run_record_stops_the_work_before_it_starts(self):
+        for text in ("{bad", "{}", "[1]"):
+            with self.subTest(text=text):
+                (self.home / "runs.json").write_text(text)
+                r = self.restart()
+                self.assertEqual(r.status, FAILED_STATUS)
+                self.assertIn("nothing was changed", r.message)
+                self.assertEqual(self.restarts(), 0)
+                self.assertEqual(self.gw.undo("RUN-0001", "bob").status, REFUSED)
+
+    def test_damaged_run_record_closes_an_approved_request(self):
+        req = self.scale(6)
+        (self.home / "runs.json").write_text("{bad")
+        self.assertEqual(self.gw.approve(req, "alice").status, FAILED_STATUS)
+        self.assertEqual(self.replicas(), 3)
+        self.assertEqual(self.gw.approvals.get(req).status, "failed")
+
+    def test_audit_failure_after_the_change_says_the_change_was_made(self):
+        with self.audit_fails_at("executed"):
+            r = self.restart()
+        self.assertEqual(self.restarts(), 1)
+        self.assertEqual(r.status, UNRECORDED)
+        self.assertIn("the change was made", r.message)
+        self.assertIn("disk full", r.message)
+        self.assertEqual(r.run_id, "RUN-0001")
+
+    def test_run_record_failure_after_the_change_is_still_audited(self):
+        req = self.scale(6)
+        with mock.patch("safe_ops.gateway.save_runs", side_effect=OSError("disk full")):
+            r = self.gw.approve(req, "alice")
+        self.assertEqual(self.replicas(), 6)
+        self.assertEqual(r.status, UNRECORDED)
+        self.assertIn("the change was made", r.message)
+        self.assertEqual(self.gw.approvals.get(req).status, "executed")
+        self.assertEqual(self.gw.audit.entries()[-1]["event"], "executed")
+
+    def test_queue_failure_after_the_change_says_the_change_was_made(self):
+        req = self.scale(6)
+        real = self.gw.approvals.update
+
+        def update(item):
+            if item.status == "executed":
+                raise OSError("disk full")
+            real(item)
+        with mock.patch.object(self.gw.approvals, "update", update):
+            r = self.gw.approve(req, "alice")
+        self.assertEqual(self.replicas(), 6)
+        self.assertEqual(r.status, UNRECORDED)
+        self.assertEqual(self.gw.approve(req, "bob").status, REFUSED)
+
+    def test_audit_failure_after_an_undo_says_it_was_undone(self):
+        run_id = self.gw.approve(self.scale(6), "alice").run_id
+        with self.audit_fails_at("undone"):
+            r = self.gw.undo(run_id, "bob")
+        self.assertEqual(self.replicas(), 3)
+        self.assertEqual(r.status, UNRECORDED)
+        self.assertIn("was undone", r.message)
 
 
 class ParallelWorkTests(Base):

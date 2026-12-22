@@ -175,7 +175,15 @@ class Executor:
 
 
 def load_runs(path: Path) -> list[dict[str, Any]]:
-    return json.loads(path.read_text()) if path.exists() else []
+    if not path.exists():
+        return []
+    try:
+        runs = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ActionFailed(f"the record of past runs cannot be read: {exc}") from exc
+    if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
+        raise ActionFailed("the record of past runs cannot be read: it is not a list of runs")
+    return runs
 
 
 def save_runs(path: Path, runs: list[dict[str, Any]]) -> None:

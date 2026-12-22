@@ -21,8 +21,10 @@ from .environment import ActionFailed, MockEnvironment
 from .executor import Executor, load_runs, save_runs
 from .policy import Decision, Outcome, Policy, decide
 
-EXECUTED_STATUS, BLOCKED, WAITING, FAILED_STATUS, REFUSED = (
-    "executed", "blocked", "waiting_for_approval", "failed", "refused",
+# UNRECORDED: the change was made, but writing it down afterwards failed. It is not
+# "failed", because that would tell the caller nothing changed.
+EXECUTED_STATUS, BLOCKED, WAITING, FAILED_STATUS, REFUSED, UNRECORDED = (
+    "executed", "blocked", "waiting_for_approval", "failed", "refused", "executed_not_recorded",
 )
 
 
@@ -165,10 +167,15 @@ class Gateway:
         result = self._execute(base, decision, request_id=req.id, expected=req.preview)
         if result.status == EXECUTED_STATUS:
             result.message = f"approved by {approver}, then ran exactly the request that was queued"
-        req = self.approvals.get(req.id)
-        req.status = EXECUTED if result.status == EXECUTED_STATUS else FAILED
-        self.approvals.update(req)
         result.request_id = req.id
+        ran = result.status in (EXECUTED_STATUS, UNRECORDED)
+        req.status = EXECUTED if ran else FAILED
+        try:
+            self.approvals.update(req)
+        except (OSError, ValueError) as exc:  # the saved status stays "approved", so it still can't run again
+            if ran:
+                result.status = UNRECORDED
+                result.message = f"the change was made, but recording it failed: {exc}"
         return result
 
     @_locked
@@ -206,15 +213,17 @@ class Gateway:
     @_locked
     def undo(self, run_id: str, approver: str) -> Result:
         """Put back what one run changed. Approvers only, once, and only if nothing changed it since."""
-        runs = load_runs(self.runs_path)
-        run = next((r for r in runs if r["id"] == run_id), None)
-
         def refuse(msg: str) -> Result:
             self.audit.record("undo_refused", run_id=run_id, by=approver, reason=msg)
             return Result(REFUSED, msg, run_id=run_id)
 
         if approver not in self.policy.approvers:
             return refuse(f"{approver!r} is not an approver, so cannot undo")
+        try:
+            runs = load_runs(self.runs_path)
+        except ActionFailed as exc:
+            return refuse(str(exc))
+        run = next((r for r in runs if r["id"] == run_id), None)
         if run is None:
             return refuse(f"no run {run_id!r}")
         if run.get("undone_by"):
@@ -232,9 +241,24 @@ class Gateway:
         except ActionFailed as exc:
             return refuse(str(exc))
         run["undone_by"] = approver
-        save_runs(self.runs_path, runs)
-        self.audit.record("undone", run_id=run_id, by=approver, action=run["action"], changes=reverted)
+        problem = self._write_down(runs, "undone", run_id=run_id, by=approver, action=run["action"], changes=reverted)
+        if problem:
+            return Result(UNRECORDED, f"{run_id} was undone, but recording it failed: {problem}",
+                          run_id=run_id, changes=reverted)
         return Result(EXECUTED_STATUS, f"{run_id} undone by {approver}", run_id=run_id, changes=reverted)
+
+    def _write_down(self, runs: list[dict[str, Any]], event: str, **fields: Any) -> str | None:
+        """Record a change that was already made, in both places. Returns what went wrong, never raises."""
+        problems = []
+        try:
+            save_runs(self.runs_path, runs)
+        except OSError as exc:
+            problems.append(f"the record of past runs cannot be written: {exc}")
+        try:
+            self.audit.record(event, **fields)
+        except AuditError as exc:
+            problems.append(str(exc))
+        return "; ".join(problems) or None
 
     def _timeout(self, action: str) -> float:
         rule = self.policy.actions.get(action)
@@ -258,6 +282,12 @@ class Gateway:
         except AuditError as exc:
             return Result(FAILED_STATUS, f"{exc}; refused to run without a record (nothing was changed)",
                           decision, request_id)
+        # Read the record of past runs now: finding it damaged after the change would be too late.
+        try:
+            runs = load_runs(self.runs_path)
+        except ActionFailed as exc:
+            self.audit.record("failed", **base, **extra, error=str(exc))
+            return Result(FAILED_STATUS, f"{exc} (nothing was changed)", decision, request_id)
         # The ticket is how the executor knows the policy (and a human, if needed) said yes.
         ticket = self.executor.issue_ticket(action, params)
         try:
@@ -265,10 +295,12 @@ class Gateway:
         except Exception as exc:  # whatever went wrong, it is logged; the copy-first run saved nothing
             self.audit.record("failed", **base, **extra, error=str(exc) or type(exc).__name__)
             return Result(FAILED_STATUS, f"{exc} (nothing was changed)", decision, request_id)
-        runs = load_runs(self.runs_path)
         run_id = f"RUN-{len(runs) + 1:04d}"
         runs.append({"id": run_id, "agent": base["agent"], "action": action, "params": params,
                      "request_id": request_id, "changes": done.changes, "undone_by": None})
-        save_runs(self.runs_path, runs)
-        self.audit.record("executed", **base, **extra, run_id=run_id, output=done.output, changes=done.changes)
+        problem = self._write_down(runs, "executed", **base, **extra, run_id=run_id,
+                                   output=done.output, changes=done.changes)
+        if problem:
+            return Result(UNRECORDED, f"the change was made, but recording it failed: {problem}",
+                          decision, request_id, done.output, run_id, done.changes)
         return Result(EXECUTED_STATUS, "ran", decision, request_id, done.output, run_id, done.changes)

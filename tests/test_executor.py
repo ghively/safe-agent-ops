@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from safe_ops.environment import ActionFailed, MockEnvironment
-from safe_ops.executor import Executor, TimedOut, Unauthorized
+from safe_ops.executor import Executor, StateChanged, TimedOut, Unauthorized
 from safe_ops.gateway import EXECUTED_STATUS, REFUSED, WAITING, Gateway
 from safe_ops.policy import Policy
 
@@ -85,6 +85,13 @@ class ExecutorTests(unittest.TestCase):
             broken.run("scale_service", SCALE, broken.issue_ticket("scale_service", SCALE))
         self.assertEqual(self.replicas(), 3)
 
+    def test_run_saves_nothing_if_the_change_is_not_the_expected_one(self):
+        shown = self.ex.dry_run("scale_service", SCALE)
+        self.env.run("scale_service", {**SCALE, "replicas": 8})
+        with self.assertRaises(StateChanged):
+            self.ex.run("scale_service", SCALE, self.ex.issue_ticket("scale_service", SCALE), expected=shown)
+        self.assertEqual(self.replicas(), 8)
+
     def test_undo_puts_values_back(self):
         done = self.ex.run("scale_service", SCALE, self.ex.issue_ticket("scale_service", SCALE))
         self.ex.undo(done.changes)
@@ -128,9 +135,16 @@ class GatewayExecutionTests(unittest.TestCase):
         self.assertEqual(run.status, EXECUTED_STATUS)
         self.assertEqual(self.gw.undo(run.run_id, "ops-bot").status, REFUSED)
         self.assertEqual(self.gw.undo(run.run_id, "bob").status, EXECUTED_STATUS)
-        self.assertEqual(self.gw.undo(run.run_id, "bob").status, REFUSED)
+        again = self.gw.undo(run.run_id, "bob")
+        self.assertEqual(again.status, REFUSED)
+        self.assertIn("already undone by bob", again.message)
         self.assertEqual(self.gw.env.state()["envs"]["prod"]["services"]["checkout"]["replicas"], 3)
         self.assertTrue(self.gw.audit.verify()[0])
+
+    def test_undo_refused_when_there_is_nothing_to_undo(self):
+        run = self.gw.submit("ops-bot", "list_services", {"env": "prod"})
+        self.assertIn("changed nothing", self.gw.undo(run.run_id, "bob").message)
+        self.assertIn("no run 'RUN-0099'", self.gw.undo("RUN-0099", "bob").message)
 
     def test_undo_refused_for_actions_marked_not_reversible(self):
         req = self.gw.submit("ops-bot", "rotate_secret", {"secret": "payment-gateway-key", "env": "staging"}).request_id
